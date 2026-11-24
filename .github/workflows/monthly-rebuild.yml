@@ -1,0 +1,100 @@
+name: Monthly rebuild
+on:
+  schedule:
+    - cron: '23 4 1 * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: monthly-rebuild
+  cancel-in-progress: false
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select latest stable release and checkout its code
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > /tmp/release.json
+          TAG=$(jq -r .tag_name /tmp/release.json)
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.+-][A-Za-z0-9.-]+)?$ ]]
+          jq -e '.draft == false and .prerelease == false and .immutable != true' /tmp/release.json
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "REBUILD_DATE=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
+          git checkout --detach "refs/tags/$TAG"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y coreutils quilt parted qemu-user-static debootstrap zerofree zip dosfstools libcap2-bin grep rsync xz-utils file git curl bc xxd kpartx libarchive-tools arch-test bmap-tools kmod e2fsprogs pigz
+      - name: Prepare pi-gen
+        run: |
+          git clone --depth=1 --branch arm64 https://github.com/RPi-Distro/pi-gen.git /tmp/pi-gen
+          cp -r stage-tipi /tmp/pi-gen/stage-tipi
+          chmod +x /tmp/pi-gen/stage-tipi/prerun.sh /tmp/pi-gen/stage-tipi/01-config/00-run.sh /tmp/pi-gen/stage-tipi/01-config/files/start.sh
+          touch /tmp/pi-gen/stage{0,1,2}/SKIP_IMAGES
+          cat > /tmp/pi-gen/config <<'EOF'
+          IMG_NAME="RuntipiOS"
+          RELEASE="trixie"
+          DEPLOY_COMPRESSION="xz"
+          TARGET_HOSTNAME="tipisetup"
+          FIRST_USER_NAME="tipi"
+          FIRST_USER_PASS="tipipassword"
+          ENABLE_SSH=1
+          LOCALE_DEFAULT="en_GB.UTF-8"
+          KEYBOARD_KEYMAP="us"
+          KEYBOARD_LAYOUT="English (US)"
+          TIMEZONE_DEFAULT="UTC"
+          WPA_COUNTRY="US"
+          DISABLE_FIRST_BOOT_USER_RENAME=1
+          DISABLE_FIRST_BOOT_WIZARD=1
+          STAGE_LIST="stage0 stage1 stage2 stage-tipi"
+          EOF
+      - name: Build image
+        working-directory: /tmp/pi-gen
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: sudo bash build.sh
+      - name: Prepare dated image and checksums
+        run: |
+          mkdir -p output
+          shopt -s nullglob
+          IMAGES=(/tmp/pi-gen/deploy/*.img.xz)
+          [[ ${#IMAGES[@]} -eq 1 ]]
+          NAME="RuntipiOS-${TAG}-rebuild-${REBUILD_DATE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-arm64.img.xz"
+          cp "${IMAGES[0]}" "output/$NAME"
+          xz -t "output/$NAME"
+          (cd output && sha256sum "$NAME" > "$NAME.sha256")
+          echo "IMAGE_NAME=$NAME" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: monthly-rebuild-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Publish then clean previous rebuilds
+        run: |
+          set -euo pipefail
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .id)
+          [[ "$CURRENT" == "$(jq -r .id /tmp/release.json)" ]]
+          gh release upload "$TAG" output/* --repo "$GITHUB_REPOSITORY"
+          mkdir -p /tmp/verify-rebuild
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$IMAGE_NAME" --pattern "$IMAGE_NAME.sha256" --dir /tmp/verify-rebuild
+          (cd /tmp/verify-rebuild && sha256sum -c "$IMAGE_NAME.sha256")
+          jq -r '.body // ""' /tmp/release.json > /tmp/notes.md
+          printf '\nRebuild UTC: %s — `%s`\n' "$REBUILD_DATE" "$IMAGE_NAME" >> /tmp/notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file /tmp/notes.md
+          PREFIX="RuntipiOS-${TAG}-rebuild-"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > /tmp/assets.txt
+          while IFS= read -r ASSET; do
+            if [[ "$ASSET" == "$PREFIX"* && ( "$ASSET" == *-arm64.img.xz || "$ASSET" == *-arm64.img.xz.sha256 ) && "$ASSET" != "$IMAGE_NAME" && "$ASSET" != "$IMAGE_NAME.sha256" ]]; then
+              gh release delete-asset "$TAG" "$ASSET" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+          done < /tmp/assets.txt
+      - name: Build logs on failure
+        if: failure()
+        run: find /tmp/pi-gen -name '*.log' -exec tail -50 {} \; 2>/dev/null || true

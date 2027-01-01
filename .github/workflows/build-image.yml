@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag pour publier (ex: v1.0.0) — laisser vide pour un build de test'
+        description: 'Release tag pour publier (ex: RuntipiOS-Trixie ou vX.Y.Z) — laisser vide pour un build de test'
         required: false
         default: ''
 
@@ -124,8 +124,8 @@ jobs:
         run: |
           # Validation stricte du tag (sécurité : évite l'injection de commandes)
           RAW_TAG="${INPUT_TAG:-$REF_TAG}"
-          if ! echo "$RAW_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'; then
-            echo "ERROR: tag invalide : '$RAW_TAG' (attendu : vX.Y.Z)"
+          if [[ "$RAW_TAG" != "RuntipiOS-Trixie" && ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: tag invalide : '$RAW_TAG' (attendu : RuntipiOS-Trixie ou vX.Y.Z)"
             exit 1
           fi
           TAG="$RAW_TAG"
@@ -165,7 +165,7 @@ jobs:
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "${{ github.sha }}" \
-            --title "RuntipiOS $TAG" \
+            --title "RuntipiOS Trixie" \
             --notes "$BODY" \
             "${FILES[@]}" 2>/dev/null || true
           # Si la release existait déjà (créée via GitHub), ajoute/remplace les assets
@@ -176,5 +176,5 @@ jobs:
           # Met toujours à jour la description de la release avec le texte du workflow
           gh release edit "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "RuntipiOS $TAG" \
+            --title "RuntipiOS Trixie" \
             --notes "$BODY"
